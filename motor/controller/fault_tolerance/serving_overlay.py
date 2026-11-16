@@ -30,6 +30,14 @@ class ServingOverlay:
     # Without this, the full SET the Controller pushes when the emptied
     # Coordinator turns not-ready re-adds the instance a second later.
     _held: set[int] = set()
+    # Migration phases keep the survivors routable but hide the faulty rank.
+    # They must NOT join _WITHDRAWN_PHASES: withdrawing the whole instance would
+    # leave the surviving pods unable to serve the requests being migrated.
+    _SURVIVOR_ONLY_PHASES = {
+        FtPhase.MIGRATING.value,
+        FtPhase.RECYCLING_POD.value,
+        FtPhase.WAITING_REBUILD.value,
+    }
     # One SET at a time: construct roster → POST → commit NORMAL. Two overlapping
     # publish_restored() calls would otherwise SET a stale projection of the
     # instance that just restored.
@@ -76,6 +84,12 @@ class ServingOverlay:
             return None if snapshot.id in cls._held else snapshot
         if runtime["phase"] in cls._WITHDRAWN_PHASES:
             return None
+
+        if runtime["phase"] in cls._SURVIVOR_ONLY_PHASES:
+            # Hide exactly the ranks that are being migrated/recycled. The rest
+            # of the instance keeps serving.
+            removed = {int(rank) for rank in runtime.get("pending_removed_ranks") or []}
+            return cls._without_dead_ranks(snapshot, removed) if removed else snapshot
 
         dead_ranks = set(runtime["dead_committed"])
         if runtime["phase"] == FtPhase.SCALED_DOWN_RUNNING.value:
@@ -165,6 +179,27 @@ class ServingOverlay:
         return cls._publish_lock
 
     @classmethod
+    def _set_full_roster(cls, snapshot: Instance) -> bool:
+        """SET the complete roster. Callers hold ``_publish_lock``."""
+        event = InsEventMsg(event=EventType.SET, instances=cls._restored_roster(snapshot))
+        try:
+            return CoordinatorApiClient.send_instance_refresh(event)
+        except Exception:
+            return False
+
+    @classmethod
+    def publish_full_roster(cls, instance: Instance | ReadOnlyInstance) -> bool:
+        """Publish the complete topology after a rebuilt pod refilled its rank.
+
+        Uses SET rather than ADD: the Coordinator rejects an endpoint-set growth
+        on ADD as an instance-id conflict, and every successful recovery so far
+        (scale-up, migration rebuild) grows the set.
+        """
+        snapshot = cls._copy(instance)
+        with cls._publish_lock:
+            return cls._set_full_roster(snapshot)
+
+    @classmethod
     def publish_restored(cls, instance: Instance | ReadOnlyInstance) -> bool:
         """Second Coordinator sync: publish full topology after DP scale-up warmup.
 
@@ -184,12 +219,7 @@ class ServingOverlay:
                 return False
             # Scale-up grows the endpoint set, which the Coordinator rejects on ADD
             # as an instance-id conflict. SET carries the whole roster instead.
-            event = InsEventMsg(event=EventType.SET, instances=cls._restored_roster(snapshot))
-            try:
-                published = CoordinatorApiClient.send_instance_refresh(event)
-            except Exception:
-                published = False
-            if not published:
+            if not cls._set_full_roster(snapshot):
                 store.transition(
                     snapshot.id,
                     last_error="ServingOverlay restored publication pending",

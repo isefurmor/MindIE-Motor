@@ -18,7 +18,9 @@ rules:
   verbs: ["get", "list", "watch"]
 - apiGroups: [""]
   resources: ["pods"]
-  verbs: ["get", "list", "watch"]
+  # "patch" is required for pod migration: the Controller marks the faulty Pod
+  # with the pod-status annotation so infer-operator deletes exactly that Pod.
+  verbs: ["get", "list", "watch", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

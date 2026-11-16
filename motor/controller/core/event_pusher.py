@@ -75,6 +75,13 @@ class EventPusher(Observer):
             self._set_sync_interval = config.event_config.coordinator_set_sync_interval
             ft_config = config.fault_tolerance_config
             self.enable_dp_scale_down = ft_config.enable_fault_tolerance and ft_config.enable_dp_scale_down
+            # Any FT transaction that reshapes the serving view must go through
+            # ServingOverlay. Faulty-pod migration does it without DP scale-down,
+            # and without this switch the periodic SET would re-add the faulty
+            # endpoint a few seconds after it was withdrawn (G11).
+            self.enable_serving_overlay = ft_config.enable_fault_tolerance and (
+                ft_config.enable_dp_scale_down or ft_config.pod_migration_config.enable_pod_migration
+            )
 
         # Track last periodic SET sync time (initialized to now so first sync fires after interval)
         self._last_set_sync_time = time.time()
@@ -153,16 +160,23 @@ class EventPusher(Observer):
             self._set_sync_interval = config.event_config.coordinator_set_sync_interval
             ft_config = config.fault_tolerance_config
             self.enable_dp_scale_down = ft_config.enable_fault_tolerance and ft_config.enable_dp_scale_down
+            # Any FT transaction that reshapes the serving view must go through
+            # ServingOverlay. Faulty-pod migration does it without DP scale-down,
+            # and without this switch the periodic SET would re-add the faulty
+            # endpoint a few seconds after it was withdrawn (G11).
+            self.enable_serving_overlay = ft_config.enable_fault_tolerance and (
+                ft_config.enable_dp_scale_down or ft_config.pod_migration_config.enable_pod_migration
+            )
 
     def _project_instance(self, instance: ReadOnlyInstance) -> Instance | None:
-        if not self.enable_dp_scale_down:
+        if not self.enable_serving_overlay:
             return instance.to_instance()
         return _get_serving_overlay().project(instance)
 
     def _serving_snapshot(self) -> tuple[list[Instance], tuple]:
         with self.lock:
             instances = list(self.instances.values())
-        if not self.enable_dp_scale_down:
+        if not self.enable_serving_overlay:
             projected = [instance.to_instance() for instance in instances]
             return projected, tuple(sorted(instance.id for instance in projected))
         serving_overlay = _get_serving_overlay()
@@ -313,7 +327,7 @@ class EventPusher(Observer):
                     self._last_sent_fingerprint = set_fingerprint
                     self.is_coordinator_reset = False
                     self._resync_after_hb_loss = False
-                if self.enable_dp_scale_down and event_type in {EventType.ADD, EventType.RESUME, EventType.SET}:
+                if self.enable_serving_overlay and event_type in {EventType.ADD, EventType.RESUME, EventType.SET}:
                     _get_serving_overlay().mark_published(event_msg.instances)
 
     def notify_coordinator_failover(self, master_host: str | None = None) -> None:

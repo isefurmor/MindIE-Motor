@@ -17,8 +17,10 @@ import pytest
 from motor.common.resources.instance import InsStatus, NodeManagerInfo
 from motor.controller.fault_tolerance.strategy.engine_relaunch import (
     EngineRelaunchStrategy,
+    RelaunchContext,
     RelaunchState,
 )
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.fault_tolerance.dp_scale_down import (
     FtPhase,
     FtRuntime,
@@ -234,3 +236,83 @@ def test_stop_sets_event_and_aborts(nm_a):
         time.sleep(0.2)  # fire-and-forget abort thread
         abort_calls = [c for c in mock_client.restart_engine.call_args_list if c.kwargs.get("action") == "abort"]
         assert len(abort_calls) == 1
+
+
+def test_execute_excludes_restart_gated_pod(nm_a, nm_b):
+    """A gated pod receives no restart command and its health is not polled."""
+    instance = _make_instance([nm_a, nm_b])
+    RestartGate.reset()
+    RestartGate.block_pod(1, nm_b.pod_ip, reason="pod_migration", ttl_sec=60)
+    try:
+        with _apply_patch() as (mock_im_cls, mock_client):
+            mock_im_cls.return_value.get_instance.return_value = instance
+            mock_client.query_status.side_effect = [{"status": True}, {"status": True}]
+
+            strategy = _new_strategy()
+            strategy.execute(1)
+
+        assert strategy.is_finished()
+        assert strategy.context.current_state == RelaunchState.SUCCESS
+        restart_calls = [
+            c for c in mock_client.restart_engine.call_args_list if c.kwargs.get("action", "restart") == "restart"
+        ]
+        assert len(restart_calls) == 1
+        assert restart_calls[0].args[0] is nm_a
+        probed = [c.args[0] for c in mock_client.query_status.call_args_list]
+        assert nm_b not in probed
+    finally:
+        RestartGate.reset()
+
+
+def test_gated_pod_unreachable_does_not_escalate_to_container_restart(nm_a, nm_b):
+    """Even an unreachable gated pod must not push the instance into phase 2:
+    container restart is the restart the gate exists to veto.
+    """
+    instance = _make_instance([nm_a, nm_b])
+    RestartGate.reset()
+    RestartGate.block_pod(1, nm_b.pod_ip, reason="pod_migration", ttl_sec=60)
+    try:
+        with _apply_patch() as (mock_im_cls, mock_client):
+            mock_im_cls.return_value.get_instance.return_value = instance
+
+            def _query(node_mgr, **kwargs):
+                if node_mgr is nm_b:
+                    raise ConnectionError("gated pod is down")
+                return {"status": True}
+
+            mock_client.query_status.side_effect = _query
+
+            strategy = _new_strategy()
+            strategy.execute(1)
+
+        assert strategy.context.current_state == RelaunchState.SUCCESS
+        abort_calls = [c for c in mock_client.restart_engine.call_args_list if c.kwargs.get("action") == "abort"]
+        assert abort_calls == []
+    finally:
+        RestartGate.reset()
+
+
+def test_phase_restart_container_skips_abort_for_gated_pod(nm_a, nm_b):
+    """Phase 2 abort unfreezes the suicide counter — exactly the container
+    restart the gate forbids — so a gated pod must never receive it.
+    """
+    RestartGate.reset()
+    RestartGate.block_pod(1, nm_b.pod_ip, reason="pod_migration", ttl_sec=60)
+    try:
+        strategy = _new_strategy()
+        strategy.context = RelaunchContext(instance_id=1)
+        strategy.context.node_managers = [nm_a, nm_b]
+        strategy.context.dispatch_results = {nm_a.pod_ip: False, nm_b.pod_ip: False}
+
+        with patch(
+            "motor.controller.fault_tolerance.strategy.engine_relaunch.NodeManagerApiClient"
+        ) as mock_client:
+            mock_client.restart_engine.return_value = True
+            strategy._phase_restart_container()
+
+        aborted = [c.args[0] for c in mock_client.restart_engine.call_args_list if c.kwargs.get("action") == "abort"]
+        assert aborted == [nm_a]
+        assert strategy.is_finished()
+        assert strategy.is_failed()
+    finally:
+        RestartGate.reset()

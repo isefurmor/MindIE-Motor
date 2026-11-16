@@ -12,6 +12,7 @@
 from motor.common.logger import get_logger
 from motor.controller.api_client.node_manager_api_client import NodeManagerApiClient, NodeManagerStopStatus
 from motor.controller.core.instance_manager import InstanceManager
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.fault_tolerance.strategy.base import StrategyBase
 
 logger = get_logger(__name__)
@@ -61,6 +62,18 @@ class NmSuicideStrategy(StrategyBase):
                     "NmSuicide aborted: no NodeManagers. instance_id=%d, job_name=%s",
                     instance.id,
                     instance.job_name,
+                )
+                return
+
+            blocked = [nm.pod_ip for nm in node_managers if RestartGate.is_blocked(instance.id, nm.pod_ip)]
+            if blocked:
+                # C5 semantics is "the whole instance exits together"; skipping
+                # only the gated pod would leave a split collective group. So the
+                # only correct move is to abandon the whole strategy.
+                logger.warning(
+                    "NmSuicide abandoned: instance %d has restart-gated pod(s) %s",
+                    instance.id,
+                    blocked,
                 )
                 return
 

@@ -250,3 +250,48 @@ def test_publish_restored_waits_for_in_flight_set(mock_refresh, _instances):
     assert order == ["send", "send", "second_done"]
     assert get_ft_runtime_store().get(11)["phase"] == FtPhase.NORMAL.value
     assert get_ft_runtime_store().get(12)["phase"] == FtPhase.NORMAL.value
+
+
+@pytest.mark.parametrize("phase", [FtPhase.MIGRATING, FtPhase.RECYCLING_POD, FtPhase.WAITING_REBUILD])
+def test_migration_phases_project_survivor_ranks_only(phase):
+    """All three migration phases serve on N-1 ranks: exactly the migrated
+    rank is hidden, the authoritative topology is untouched."""
+    instance = _instance()
+    get_ft_runtime_store().put(FtRuntime(instance_id=7, phase=phase, pending_removed_ranks=[1]))
+
+    projected = ServingOverlay.project(instance)
+
+    assert projected is not None
+    assert [endpoint.id for endpoint in projected.get_all_endpoints(True)] == [0]
+    assert sorted(endpoint.id for endpoint in instance.get_all_endpoints(True)) == [0, 1]
+
+
+@pytest.mark.parametrize("phase", [FtPhase.MIGRATING, FtPhase.RECYCLING_POD, FtPhase.WAITING_REBUILD])
+def test_migration_phases_without_removed_ranks_keep_full_view(phase):
+    """pending_removed_ranks empty (or all int-normalised away) -> nothing hidden."""
+    instance = _instance()
+    get_ft_runtime_store().put(FtRuntime(instance_id=7, phase=phase, pending_removed_ranks=[]))
+
+    projected = ServingOverlay.project(instance)
+
+    assert projected is not None
+    assert sorted(endpoint.id for endpoint in projected.get_all_endpoints(True)) == [0, 1]
+
+
+@patch("motor.controller.core.instance_manager.InstanceManager.get_instances", return_value=[])
+@patch("motor.controller.fault_tolerance.serving_overlay.CoordinatorApiClient.send_instance_refresh")
+def test_publish_full_roster_sets_complete_roster(mock_refresh, _unused):
+    """After the rebuilt pod refilled its rank, the cut-over SET must carry
+    the whole roster (ADD would be rejected as an endpoint-set growth)."""
+    mock_refresh.return_value = True
+    instance = _instance()
+    get_ft_runtime_store().put(FtRuntime(instance_id=7, phase=FtPhase.WAITING_REBUILD))
+    # the rebuilt pod registered under a new IP on the same rank slot
+    instance.add_endpoints("192.0.2.3", {1: Endpoint(id=1, ip="192.0.2.3", business_port="8000")})
+
+    assert ServingOverlay.publish_full_roster(instance) is True
+
+    event = mock_refresh.call_args.args[0]
+    assert event.event == EventType.SET
+    assert sorted(endpoint.id for endpoint in event.instances[0].get_all_endpoints(True)) == [0, 1]
+    assert sorted(event.instances[0].endpoints) == ["192.0.2.1", "192.0.2.3"]

@@ -105,6 +105,9 @@ class InstanceAssembler(ThreadSafeSingleton):
             self.instance_assembler_cmd_send_internal = config.instance_config.instance_assembler_cmd_send_interval
             self.send_cmd_retry_times = config.instance_config.send_cmd_retry_times
             self.enable_dp_scale_up = config.fault_tolerance_config.enable_dp_scale_up
+            # A same-ordinal rebuild after migration registers exactly like a
+            # scale-up joiner, so the join path must be open for it too.
+            self.enable_pod_migration = config.fault_tolerance_config.pod_migration_config.enable_pod_migration
 
         # Version control for data persistence
         self._data_version = 0
@@ -183,6 +186,9 @@ class InstanceAssembler(ThreadSafeSingleton):
             self.instance_assembler_cmd_send_internal = config.instance_config.instance_assembler_cmd_send_interval
             self.send_cmd_retry_times = config.instance_config.send_cmd_retry_times
             self.enable_dp_scale_up = config.fault_tolerance_config.enable_dp_scale_up
+            # A same-ordinal rebuild after migration registers exactly like a
+            # scale-up joiner, so the join path must be open for it too.
+            self.enable_pod_migration = config.fault_tolerance_config.pod_migration_config.enable_pod_migration
 
             # Update ETCD client with new configuration
             self.etcd_client = EtcdClient(etcd_config=self.etcd_config, tls_config=self.etcd_tls_config)
@@ -579,14 +585,17 @@ class InstanceAssembler(ThreadSafeSingleton):
     def _join_or_reject_assembled(self, msg: RegisterMsg | ReregisterMsg) -> int:
         """Attach a replacement Pod to a still-ACTIVE scaled-down instance.
 
-        Replacement join is only available when DP scale-up is enabled. With the
-        switch off, an already assembled instance rejects every registration.
+        Replacement join is available when DP scale-up is enabled, and also when
+        pod migration is enabled: a migrated Pod is rebuilt under the same
+        ordinal and must rejoin the very same rank slot, which is the same
+        registration flow. With both switches off, an already assembled
+        instance rejects every registration.
         A replacement must report the same ``ft_capability`` as the instance.
         Mixing engines with different FT capabilities is rejected the same way
         as a pod that joins while the instance is still assembling.
         """
         with self.config_lock:
-            scale_up_enabled = self.enable_dp_scale_up
+            scale_up_enabled = self.enable_dp_scale_up or self.enable_pod_migration
         if not scale_up_enabled:
             logger.info("Instance %s already registered, no need to register again.", msg.job_name)
             return -1
@@ -617,6 +626,13 @@ class InstanceAssembler(ThreadSafeSingleton):
             FtPhase.SCALED_DOWN_RUNNING.value,
             FtPhase.POST_SCALE_CLEANUP.value,
             FtPhase.WARMING_UP.value,
+            # Migration round: the rebuilt Pod can register while the source is
+            # still being stopped (RECYCLING_POD) or while the controller is
+            # already waiting for it (WAITING_REBUILD). MIGRATING is
+            # deliberately absent: the source Pod still holds its ranks there,
+            # so any registration would be a foreign Pod, not the rebuild.
+            FtPhase.RECYCLING_POD.value,
+            FtPhase.WAITING_REBUILD.value,
         }:
             logger.info("Instance %s already registered, no need to register again.", msg.job_name)
             return -1

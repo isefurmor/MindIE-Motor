@@ -115,6 +115,53 @@ class DpScaleDownConfig:
 
 
 @dataclass
+class PodMigrationConfig:
+    """Tuning for faulty-pod data migration and same-ordinal rebuild.
+
+    The migration execution body lives in NodeManager; the Controller only
+    dispatches, polls, cancels and orchestrates the pod recycle. Enabling this
+    without ``enable_fault_tolerance`` is rejected, and every new code path is
+    unreachable while ``enable_pod_migration`` is false.
+    """
+
+    enable_pod_migration: bool = False
+    # Single HTTP request budget (the migration endpoints are served by the
+    # faulty pod's own NodeManager, same transport as /node-manager/stop).
+    request_timeout_sec: float = 10.0
+    # Status polling interval. Kept at 1s on purpose: the NodeManager stub used
+    # for link validation returns SUCCEEDED after 5s, and a 5s interval would
+    # only poll once and make the wait unobservable.
+    poll_interval_sec: float = 1.0
+    # Total migration budget; on expiry the task is cancelled and the strategy
+    # fails over without stopping the source pod.
+    migration_timeout_sec: int = 300
+    # Budget for stopping the NodeManager and clearing the roster.
+    recycle_wait_timeout_sec: int = 120
+    # Budget for the pod to disappear from the API server after the annotation
+    # patch (30s grace + operator reaction + margin).
+    pod_delete_timeout_sec: int = 90
+    pod_recycle_channel: str = "operator-annotation"
+    # Budget for the rebuilt pod to register and refill its rank slot.
+    rebuild_wait_timeout_sec: int = 600
+    # How long the instance keeps serving on N-1 ranks before failing over.
+    degraded_hold_sec: int = 1800
+    # Retries for one create/query call (transport / 5xx only).
+    max_attempts: int = 1
+    # Cumulative migrations for the same rank inside attempt_window_sec; the
+    # only brake against a delete-rebuild loop on an unfixed fault slot.
+    max_migration_attempts: int = 3
+    attempt_window_sec: int = 3600
+    target_selection: str = "least_workload"
+    target_pod_ip: str = ""
+    require_engine_evidence: bool = False
+    on_failure: str = "reconfigure"
+    # 0 means "auto": migration + recycle + rebuild budgets + 60s.
+    restart_gate_ttl_sec: int = 0
+    # Only take over pod-level faults whose node is still Ready.
+    require_local_fault: bool = True
+
+
+@dataclass
 class FaultToleranceConfig:
     """Fault tolerance configuration class"""
 
@@ -149,6 +196,9 @@ class FaultToleranceConfig:
     # VLLM_ASCEND_ENABLE_MOE_DISTRIBUTE_V3=1.
     enable_dp_scale_up: bool = False
     dp_scale_down_config: DpScaleDownConfig = field(default_factory=DpScaleDownConfig)
+    # Faulty-pod data migration (experimental). Disabled by default; every new
+    # code path stays unreachable until it is turned on.
+    pod_migration_config: PodMigrationConfig = field(default_factory=PodMigrationConfig)
     # Controller-owned window for collecting one DP domain's engine fault
     # statuses after the first UNHEALTHY or DEAD report.
     fault_collection_timeout_seconds: float = 60.0
@@ -277,6 +327,7 @@ class ControllerConfig:
             if "fault_tolerance_config" in cfg:
                 fault_tolerance_config = dict(cfg["fault_tolerance_config"])
                 dp_scale_down_config = fault_tolerance_config.pop("dp_scale_down_config", None)
+                pod_migration_config = fault_tolerance_config.pop("pod_migration_config", None)
                 update_config_from_dict(config.fault_tolerance_config, fault_tolerance_config)
                 if dp_scale_down_config is not None:
                     if not isinstance(dp_scale_down_config, dict):
@@ -284,6 +335,13 @@ class ControllerConfig:
                     update_config_from_dict(
                         config.fault_tolerance_config.dp_scale_down_config,
                         dp_scale_down_config,
+                    )
+                if pod_migration_config is not None:
+                    if not isinstance(pod_migration_config, dict):
+                        raise ValueError("pod_migration_config must be an object")
+                    update_config_from_dict(
+                        config.fault_tolerance_config.pod_migration_config,
+                        pod_migration_config,
                     )
 
             if "standby_config" in cfg:
@@ -400,6 +458,40 @@ class ControllerConfig:
             errors.append("fault_collection_timeout_seconds must be in range (0, 600]")
         if not (0 < ft_config.hardware_ft_correlation_window_sec <= 60):
             errors.append("hardware_ft_correlation_window_sec must be in range (0, 60]")
+
+        migration_config = ft_config.pod_migration_config
+        if migration_config.enable_pod_migration and not ft_config.enable_fault_tolerance:
+            errors.append("pod_migration_config.enable_pod_migration requires enable_fault_tolerance")
+        if not (0 < migration_config.request_timeout_sec <= 60):
+            errors.append("pod_migration_config.request_timeout_sec must be in range (0, 60]")
+        if not (0 < migration_config.poll_interval_sec <= 60):
+            errors.append("pod_migration_config.poll_interval_sec must be in range (0, 60]")
+        if not (1 <= migration_config.migration_timeout_sec <= 3600):
+            errors.append("pod_migration_config.migration_timeout_sec must be in range 1-3600")
+        if not (1 <= migration_config.recycle_wait_timeout_sec <= 600):
+            errors.append("pod_migration_config.recycle_wait_timeout_sec must be in range 1-600")
+        if not (1 <= migration_config.pod_delete_timeout_sec <= 600):
+            errors.append("pod_migration_config.pod_delete_timeout_sec must be in range 1-600")
+        if not (1 <= migration_config.rebuild_wait_timeout_sec <= 3600):
+            errors.append("pod_migration_config.rebuild_wait_timeout_sec must be in range 1-3600")
+        if not (0 <= migration_config.degraded_hold_sec <= 86400):
+            errors.append("pod_migration_config.degraded_hold_sec must be in range 0-86400")
+        if not (1 <= migration_config.max_attempts <= 5):
+            errors.append("pod_migration_config.max_attempts must be in range 1-5")
+        if not (1 <= migration_config.max_migration_attempts <= 10):
+            errors.append("pod_migration_config.max_migration_attempts must be in range 1-10")
+        if not (60 <= migration_config.attempt_window_sec <= 86400):
+            errors.append("pod_migration_config.attempt_window_sec must be in range 60-86400")
+        if migration_config.target_selection not in ("least_workload", "explicit"):
+            errors.append("pod_migration_config.target_selection must be least_workload or explicit")
+        if migration_config.target_selection == "explicit" and not migration_config.target_pod_ip:
+            errors.append("pod_migration_config.target_pod_ip is required when target_selection is explicit")
+        if migration_config.on_failure not in ("reconfigure", "scale_down"):
+            errors.append("pod_migration_config.on_failure must be reconfigure or scale_down")
+        if migration_config.pod_recycle_channel not in ("operator-annotation", "nm-self", "unavailable"):
+            errors.append(
+                "pod_migration_config.pod_recycle_channel must be operator-annotation, nm-self or unavailable"
+            )
         # Validate standby configuration
         if self.standby_config.master_standby_check_interval <= 0:
             errors.append("master_standby_check_interval must be greater than 0")

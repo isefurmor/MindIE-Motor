@@ -1004,3 +1004,139 @@ def test_fault_recovery_config_validation(attr, value, expected):
         config.validate_config()
 
     assert expected in str(exc_info.value)
+
+
+def test_config_pod_migration_defaults_are_off():
+    """Pod migration ships disabled: with the switch off nothing new is reachable."""
+    config = ControllerConfig()
+    migration = config.fault_tolerance_config.pod_migration_config
+
+    assert migration.enable_pod_migration is False
+    # 1 s polling is deliberate: the NodeManager placeholder returns after 5 s,
+    # so a 5 s interval would make the wait unobservable.
+    assert migration.poll_interval_sec == 1.0
+    assert migration.migration_timeout_sec == 300
+    assert migration.rebuild_wait_timeout_sec == 600
+    assert migration.degraded_hold_sec == 1800
+    assert migration.max_migration_attempts == 3
+    assert migration.attempt_window_sec == 3600
+    assert migration.target_selection == "least_workload"
+    assert migration.on_failure == "reconfigure"
+    assert migration.pod_recycle_channel == "operator-annotation"
+    # Default on: a NotReady node cannot be migrated off (data is gone and the
+    # Pod name is not released), so it must not be planned at all.
+    assert migration.require_local_fault is True
+    # 0 = auto = migration + recycle + rebuild + degraded hold + 60 s.
+    assert migration.restart_gate_ttl_sec == 0
+
+
+def test_config_pod_migration_nested_parsing(_temp_json_file):
+    test_config = {
+        "fault_tolerance_config": {
+            "enable_fault_tolerance": True,
+            "pod_migration_config": {
+                "enable_pod_migration": True,
+                "migration_timeout_sec": 120,
+                "target_selection": "explicit",
+                "target_pod_ip": "10.0.0.7",
+            },
+        }
+    }
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    config = ControllerConfig.from_json(_temp_json_file)
+    migration = config.fault_tolerance_config.pod_migration_config
+
+    assert migration.enable_pod_migration is True
+    assert migration.migration_timeout_sec == 120
+    assert migration.target_selection == "explicit"
+    assert migration.target_pod_ip == "10.0.0.7"
+    # Untouched fields keep their defaults.
+    assert migration.rebuild_wait_timeout_sec == 600
+
+
+def test_config_pod_migration_rejects_non_object(_temp_json_file):
+    test_config = {"fault_tolerance_config": {"pod_migration_config": "on"}}
+    with open(_temp_json_file, "w", encoding="utf-8") as f:
+        json.dump(test_config, f)
+
+    with pytest.raises(ValueError) as exc_info:
+        ControllerConfig.from_json(_temp_json_file)
+
+    assert "pod_migration_config must be an object" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "attr,value,expected",
+    [
+        (
+            "poll_interval_sec",
+            0,
+            "pod_migration_config.poll_interval_sec must be in range (0, 60]",
+        ),
+        (
+            "request_timeout_sec",
+            61,
+            "pod_migration_config.request_timeout_sec must be in range (0, 60]",
+        ),
+        (
+            "migration_timeout_sec",
+            0,
+            "pod_migration_config.migration_timeout_sec must be in range 1-3600",
+        ),
+        (
+            "max_migration_attempts",
+            0,
+            "pod_migration_config.max_migration_attempts must be in range 1-10",
+        ),
+        (
+            "attempt_window_sec",
+            10,
+            "pod_migration_config.attempt_window_sec must be in range 60-86400",
+        ),
+        (
+            "target_selection",
+            "random",
+            "pod_migration_config.target_selection must be least_workload or explicit",
+        ),
+        (
+            "on_failure",
+            "restart",
+            "pod_migration_config.on_failure must be reconfigure or scale_down",
+        ),
+        (
+            "pod_recycle_channel",
+            "magic",
+            "pod_migration_config.pod_recycle_channel must be operator-annotation, nm-self or unavailable",
+        ),
+    ],
+)
+def test_config_pod_migration_validation(attr, value, expected):
+    with pytest.raises(ValueError) as exc_info:
+        config = ControllerConfig()
+        setattr(config.fault_tolerance_config.pod_migration_config, attr, value)
+        config.validate_config()
+
+    assert expected in str(exc_info.value)
+
+
+def test_config_pod_migration_requires_fault_tolerance():
+    config = ControllerConfig()
+    config.fault_tolerance_config.enable_fault_tolerance = False
+    config.fault_tolerance_config.pod_migration_config.enable_pod_migration = True
+
+    with pytest.raises(ValueError) as exc_info:
+        config.validate_config()
+
+    assert "enable_pod_migration requires enable_fault_tolerance" in str(exc_info.value)
+
+
+def test_config_pod_migration_explicit_target_requires_ip():
+    config = ControllerConfig()
+    config.fault_tolerance_config.pod_migration_config.target_selection = "explicit"
+
+    with pytest.raises(ValueError) as exc_info:
+        config.validate_config()
+
+    assert "target_pod_ip is required when target_selection is explicit" in str(exc_info.value)

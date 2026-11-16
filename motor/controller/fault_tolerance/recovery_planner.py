@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 from dataclasses import dataclass, replace
 from enum import Enum
+from typing import Any
 
 from motor.config.controller import ControllerConfig
 from motor.controller.fault_tolerance.dp_scale_down import ScaleDownContext
@@ -31,6 +32,7 @@ def build_recovery_plan(
     generated_strategy: type[StrategyBase] | None,
     fault_level: FaultLevel,
     fault_code: int,
+    migration_context: Any = None,
 ) -> RecoveryPlan:
     """Choose a recovery path from authoritative fault evidence.
 
@@ -42,14 +44,26 @@ def build_recovery_plan(
         EngineFastRecoveryStrategy,
         EngineRelaunchStrategy,
         InstanceReconfigurationStrategy,
+        PodMigrationStrategy,
     )
     from motor.controller.fault_tolerance.strategy.fast_recovery import FastRecoveryContext
 
     fallback = InstanceReconfigurationStrategy
+    migration_config = config.fault_tolerance_config.pod_migration_config
+    if migration_config.on_failure == "scale_down":
+        fallback = DpScaleDownStrategy
     source = RecoverySource(context.source)
     evidence = context
     if context.already_removed_fault_keys and not (context.hardware_fault_observed or context.engine_fault_observed):
         return RecoveryPlan(source, None, context, fallback, evidence)
+
+    # Whole-pod hardware fault: migrate the data first, never restart the pod.
+    # The planner returns None whenever migration is not applicable (no
+    # survivor, incomplete mapping, not ACTIVE, attempts exhausted, delete
+    # channel unavailable), so the decision chain below stays byte-identical
+    # for every other fault.
+    if migration_context is not None:
+        return RecoveryPlan(source, PodMigrationStrategy, migration_context, fallback, evidence)
 
     # Engine-side recovery only applies to an ACTIVE serving instance. Keep the
     # original controller strategy for inactive instances and for hardware

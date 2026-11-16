@@ -307,3 +307,66 @@ def test_node_fault_affects_every_instance_on_node():
     fault = type("HardwareFault", (), {"npu_name": ""})()
 
     assert FaultNormalizer.hardware_fault_affects_instance(instance, "192.0.2.10", fault)
+
+
+def test_migration_phases_persist_durable_fields_and_restore_as_reconfiguring():
+    """A controller crash mid-migration must resume from RECONFIGURING with
+    the original fallback: the migration thread that owned the instance is
+    gone, so its gate and its half-finished state must not be trusted."""
+    store = FtRuntimeStore()
+    persist = Mock(return_value=True)
+    store.set_persist_callback(persist)
+    started_at = 1000.5
+
+    store.transition(
+        7,
+        phase=FtPhase.MIGRATING,
+        original_dp_ranks=[0, 1, 2],
+        migration_id="mig-0001",
+        migration_source_pod="10.0.0.4",
+        migration_target_pod="10.0.0.1",
+        migration_started_at=started_at,
+    )
+    store.bump_migration_attempt(7, 2)
+
+    persisted = store.persistent_data()["7"]
+    assert persisted["phase"] == FtPhase.MIGRATING.value
+    assert persisted["migration_id"] == "mig-0001"
+    assert persisted["migration_source_pod"] == "10.0.0.4"
+    assert persisted["migration_target_pod"] == "10.0.0.1"
+    assert persisted["migration_started_at"] == started_at
+    assert persisted["migration_attempts"]["2"] > 0
+
+    restored_store = FtRuntimeStore()
+    interrupted = restored_store.restore_persistent_data(store.persistent_data())
+
+    assert interrupted[7] == "InstanceReconfigurationStrategy"
+    runtime = restored_store.get(7)
+    assert runtime["phase"] == FtPhase.RECONFIGURING.value
+    assert "pod data migration" in runtime["last_error"]
+    # observability fields survive so the status API can still explain it
+    assert runtime["migration_source_pod"] == "10.0.0.4"
+    assert restored_store.migration_attempts_in_window(7, 3600) == 1
+
+
+def test_can_serve_whitelist_includes_migration_phases():
+    store = FtRuntimeStore()
+
+    for phase in (FtPhase.MIGRATING, FtPhase.RECYCLING_POD, FtPhase.WAITING_REBUILD):
+        store.put(FtRuntime(instance_id=7, phase=phase, serving_published=True))
+        assert store.get(7)["can_serve"] is True, phase
+        store.put(FtRuntime(instance_id=7, phase=phase, serving_published=False))
+        assert store.get(7)["can_serve"] is False, phase
+
+
+def test_migration_attempts_window_counts_only_recent_dispatches():
+    store = FtRuntimeStore()
+
+    store.transition(7, phase=FtPhase.MIGRATING)
+    store.bump_migration_attempt(7, 2)
+    store.bump_migration_attempt(7, 2)
+
+    assert store.migration_attempts_in_window(7, 3600) == 1
+    stale = {str(2): 0.0}
+    store.transition(7, migration_attempts=stale)
+    assert store.migration_attempts_in_window(7, 3600) == 0

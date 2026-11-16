@@ -3343,3 +3343,88 @@ def test_send_start_command_fails_when_cross_node_partial_endpoints(instance_ass
     assert result is False
     # Must not report success after only a subset of required nodes were started.
     assert mock_send.call_count <= 1
+
+
+def _seed_migration_wait_instance(test_config: dict, capability: FtCapabilitySnapshot) -> Instance:
+    """ACTIVE instance whose rank 2/3 pod is being migrated, waiting for the rebuild."""
+    from motor.controller.fault_tolerance.dp_scale_down import FtPhase, get_ft_runtime_store
+
+    instance = _seed_scaled_down_instance(test_config, capability)
+    store = get_ft_runtime_store()
+    store.transition(
+        instance.id,
+        phase=FtPhase.WAITING_REBUILD,
+        pending_removed_ranks=[2, 3],
+    )
+    return instance
+
+
+def test_rebuilt_pod_joins_waiting_rebuild_when_migration_enabled(instance_assembler, test_config):
+    """Migration on, scale-up off: the rebuilt pod refills the migrated rank slot."""
+    instance_assembler.enable_dp_scale_up = False
+    instance_assembler.enable_pod_migration = True
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = _seed_migration_wait_instance(test_config, capability)
+    msg = create_reregister_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        instance_id=instance.id,
+        config=test_config,
+        endpoints=[
+            Endpoint(id=8, ip=test_config["pod_ip2"], business_port="18000"),
+            Endpoint(id=9, ip=test_config["pod_ip2"], business_port="18002"),
+        ],
+    )
+    msg.ft_capability = capability.model_copy()
+    msg.device_num = 2 * test_config["tp"]
+
+    with patch.object(instance_assembler, "_send_replacement_start_command", return_value=True):
+        assert instance_assembler.reregister(msg) == 0
+
+    joined = instance.endpoints[test_config["pod_ip2"]]
+    assert instance.has_node_mgr(test_config["pod_ip2"])
+    # the rebuilt pod reuses exactly the ranks freed by the migration
+    assert set(joined) == {2, 3}
+
+
+def test_rebuilt_pod_rejected_in_waiting_rebuild_when_migration_disabled(instance_assembler, test_config):
+    """Both switches off: a WAITING_REBUILD instance still rejects every joiner."""
+    instance_assembler.enable_dp_scale_up = False
+    instance_assembler.enable_pod_migration = False
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = _seed_migration_wait_instance(test_config, capability)
+    msg = create_reregister_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        instance_id=instance.id,
+        config=test_config,
+        endpoints=[Endpoint(id=2, ip=test_config["pod_ip2"], business_port="8080")],
+    )
+    msg.ft_capability = capability.model_copy()
+
+    assert instance_assembler.reregister(msg) == -1
+    assert not instance.has_node_mgr(test_config["pod_ip2"])
+
+
+def test_registration_during_migrating_phase_is_rejected(instance_assembler, test_config):
+    """MIGRATING is deliberately not joinable: the source pod still holds its
+    ranks there, so a registration would be a foreign pod, not the rebuild."""
+    from motor.controller.fault_tolerance.dp_scale_down import FtPhase, get_ft_runtime_store
+
+    instance_assembler.enable_dp_scale_up = False
+    instance_assembler.enable_pod_migration = True
+    capability = FtCapabilitySnapshot(enabled=True, scale_down_supported=True, external_lb=True)
+    instance = _seed_scaled_down_instance(test_config, capability)
+    store = get_ft_runtime_store()
+    store.transition(instance.id, phase=FtPhase.MIGRATING, pending_removed_ranks=[2, 3])
+    msg = create_reregister_msg(
+        "test_job",
+        test_config["pod_ip2"],
+        instance_id=instance.id,
+        config=test_config,
+        endpoints=[Endpoint(id=2, ip=test_config["pod_ip2"], business_port="8080")],
+    )
+    msg.ft_capability = capability.model_copy()
+
+    assert instance_assembler.reregister(msg) == -1
+    assert not instance.has_node_mgr(test_config["pod_ip2"])

@@ -30,6 +30,7 @@ from motor.config.controller import ControllerConfig
 from motor.controller.core import ObserverEvent
 from motor.controller.core.event_pusher import EventPusher
 from motor.controller.fault_tolerance.dp_scale_down import FtPhase, FtRuntime, get_ft_runtime_store
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 
 
 # Helper functions
@@ -1593,3 +1594,74 @@ def test_disabled_dp_scale_down_bypasses_all_partial_loss_runtime_hooks():
 
     policy.assert_not_called()
     mock_client_cls.stop.assert_called_once_with(reachable[0])
+
+
+def test_restart_gate_vetoes_partial_loss_channels():
+    """While pod migration owns the instance, a missing rank must not trigger
+    the C2 partial-loss channel: heartbeat counts as complete, the instance
+    stays ACTIVE and no stop is dispatched to the survivors.
+    """
+    manager = create_instance_manager_with_config()
+    manager.enable_fault_tolerance = True
+    manager.enable_dp_scale_down = True
+    instance = create_test_instance(320, "test_gate_veto", ["192.168.1.1", "192.168.1.2"])
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    # rank 0 stops reporting: without the gate this is a partial-loss episode
+    instance.endpoints["192.168.1.1"][0].hb_timestamp = 0
+    RestartGate.reset()
+    RestartGate.suppress_partial_loss(320, ttl_sec=60)
+
+    try:
+        assert manager._is_effective_heartbeat_complete(instance) is True
+        assert manager._handle_state_transition(instance) is True
+        assert instance.status == InsStatus.ACTIVE
+
+        with (
+            patch.object(manager, "_check_node_managers_status", return_value=(True, [])) as check_status,
+            patch("motor.controller.core.instance_manager.NodeManagerApiClient") as mock_client_cls,
+        ):
+            manager._handle_inactive(InsStatus.ACTIVE, InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT, instance)
+            manager._dispatch_partial_loss_shutdown(instance, [])
+        check_status.assert_not_called()
+        mock_client_cls.stop.assert_not_called()
+        assert instance.status == InsStatus.ACTIVE
+    finally:
+        RestartGate.reset()
+
+
+def test_restart_gate_veto_expires_with_ttl():
+    """The veto is bounded: after the TTL lapses, heartbeat gaps are acted on again."""
+    manager = create_instance_manager_with_config()
+    manager.enable_fault_tolerance = True
+    manager.enable_dp_scale_down = True
+    instance = create_test_instance(321, "test_gate_ttl", ["192.168.1.1", "192.168.1.2"])
+    manager.add_instance(instance)
+    instance.update_instance_status(InsStatus.ACTIVE)
+    instance.endpoints["192.168.1.1"][0].hb_timestamp = 0
+    RestartGate.reset()
+    RestartGate.suppress_partial_loss(321, ttl_sec=0.05)
+
+    try:
+        assert manager._is_effective_heartbeat_complete(instance) is True
+        time.sleep(0.1)
+        assert manager._is_effective_heartbeat_complete(instance) is False
+    finally:
+        RestartGate.reset()
+
+
+def test_del_instance_clears_restart_gate():
+    """The instance id is recycled by re-assembly, so every veto must go with it."""
+    manager = create_instance_manager_with_config()
+    instance = create_test_instance(322, "test_gate_clear", ["192.168.1.1"])
+    manager.add_instance(instance)
+    RestartGate.reset()
+    RestartGate.block_pod(322, "192.168.1.1", reason="pod_migration", ttl_sec=600)
+    RestartGate.suppress_partial_loss(322, ttl_sec=600)
+
+    try:
+        manager.del_instance(322)
+        assert RestartGate.blocked_pods(322) == []
+        assert RestartGate.partial_loss_suppressed(322) is False
+    finally:
+        RestartGate.reset()

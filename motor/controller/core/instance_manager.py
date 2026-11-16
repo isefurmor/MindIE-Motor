@@ -33,6 +33,7 @@ from motor.controller.fault_tolerance.dp_scale_down import (
     committed_dp_ranks,
     partial_loss_policy,
 )
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.common.logger import get_logger
 from motor.common.logger.rate_limited_logger import RateLimitedLogger
 from motor.common.alarm.instance_exception_alarm import InstanceExceptionAlarm, InstanceExceptionReason
@@ -441,6 +442,9 @@ class InstanceManager(ThreadSafeSingleton):
             self.notify(ins, ObserverEvent.INSTANCE_INITIAL)
 
     def del_instance(self, ins_id: int):
+        # Release every FT veto first: the id can be reused by a re-assembled
+        # instance, and a stale gate would silently veto its restarts.
+        RestartGate.clear(ins_id)
         with self.ins_lock:
             if ins_id in self.instances:
                 job_name = self.instances[ins_id].job_name
@@ -666,6 +670,11 @@ class InstanceManager(ThreadSafeSingleton):
 
     def _is_effective_heartbeat_complete(self, instance: Instance) -> bool:
         """Check heartbeat against the active Engine FT topology."""
+        # Gate first, before the enable_dp_scale_down branch: while a faulty-pod
+        # migration owns the instance, a missing rank must not produce an
+        # INSTANCE_HEARTBEAT_TIMEOUT event at all (the whole C2 channel is vetoed).
+        if RestartGate.partial_loss_suppressed(instance.id):
+            return True
         if not self.enable_dp_scale_down:
             return instance.is_all_endpoints_alive()
         policy = partial_loss_policy(instance.id)
@@ -729,6 +738,13 @@ class InstanceManager(ThreadSafeSingleton):
             return
 
         if condition_event == InsConditionEvent.INSTANCE_HEARTBEAT_TIMEOUT:
+            if RestartGate.partial_loss_suppressed(instance.id):
+                # Second line of defence: even if an event was produced before
+                # the gate closed, do not flip the instance to INACTIVE and do
+                # not emit INSTANCE_SEPARATED (EventPusher would DEL the whole
+                # instance). See G12.
+                logger.debug("Instance %d heartbeat timeout deferred: restart gate closed", instance.id)
+                return
             policy = partial_loss_policy(instance.id) if self.enable_dp_scale_down else None
             if policy is not None and policy.protect_transaction:
                 logger.debug("Instance %d partial-loss handling deferred to Engine FT", instance.id)
@@ -777,6 +793,9 @@ class InstanceManager(ThreadSafeSingleton):
         marker clears when the instance recovers to ACTIVE or is deleted (a
         re-assembled instance gets a fresh id).
         """
+        if RestartGate.partial_loss_suppressed(instance.id):
+            logger.info("Instance %d survivor shutdown suppressed by restart gate", instance.id)
+            return
         policy = partial_loss_policy(instance.id) if self.enable_dp_scale_down else None
         if policy is not None and policy.suppress_legacy_shutdown:
             logger.info("Instance %d survivor shutdown suppressed by Engine FT", instance.id)
@@ -914,6 +933,12 @@ class InstanceManager(ThreadSafeSingleton):
             bool: Whether handle state transition is successful
         """
         from_state = instance.status
+        if RestartGate.partial_loss_suppressed(instance.id):
+            # Third line of defence. The transaction owns this instance: freeze
+            # its state so a heartbeat gap cannot turn the survivors into a
+            # partial-loss episode. Released together with the fallback edge.
+            logger.debug("Instance %d state transition deferred: restart gate closed", instance.id)
+            return True
         policy = partial_loss_policy(instance.id) if self.enable_dp_scale_down else None
         ignored_endpoint_ids = set(policy.ignored_dead_ranks) if policy else set()
         if policy is not None and policy.protect_transaction:

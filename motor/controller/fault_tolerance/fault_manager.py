@@ -37,6 +37,7 @@ from motor.controller.fault_tolerance.fault_types import (
     InstanceMetadata,
     instance_software_fault_key,
     NodeMetadata,
+    NodeStatus,
     OriginFaultLevel,
     pre_separate_fault_affects_instance,
     SoftwareFaultReportResult,
@@ -45,7 +46,17 @@ from motor.controller.fault_tolerance.mixin.persistence import _PersistenceMixin
 from motor.controller.fault_tolerance.mixin.resource_manager import (
     _ResourceManagerMixin,
 )
+from motor.controller.fault_tolerance.pod_migration import (
+    PodMigrationContext,
+    PodMigrationPlan,
+    PodMigrationPlanner,
+    Restartability,
+    RestartabilityResolver,
+    gate_ttl_sec,
+)
+from motor.controller.fault_tolerance.pod_recycle import PodRecycle
 from motor.controller.fault_tolerance.recovery_planner import build_recovery_plan
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.fault_tolerance.serving_overlay import ServingOverlay
 
 
@@ -1081,6 +1092,117 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
             hardware_mapping_complete=not has_unmapped_hardware,
         )
 
+    def _build_migration_probe(self) -> dict[str, Any] | None:
+        """Collect the pod-side facts the migration planner needs, outside any lock.
+
+        Both lookups touch the Kubernetes API and ``self.nodes``, so they must
+        run before ``InstanceMetadata.lock`` is taken: persisting fault data
+        takes ``FaultManager.lock``, and the reverse order deadlocks.
+        """
+        with self.config_lock:
+            migration_config = self.config.fault_tolerance_config.pod_migration_config
+        if not migration_config.enable_pod_migration:
+            return None
+        return {
+            "pod_node_ready": self._snapshot_pod_node_ready(),
+            # Probed once and cached: a deployment either supports single-Pod
+            # deletion or it does not.
+            "delete_channel_available": PodRecycle.available(self.k8s_client),
+        }
+
+    def _snapshot_pod_node_ready(self) -> dict[str, bool]:
+        """Map ``pod_ip -> node Ready`` from the monitored node metadata."""
+        with self.lock:
+            nodes = list(self.nodes.values())
+        ready: dict[str, bool] = {}
+        for node in nodes:
+            is_ready = node.node_status == NodeStatus.READY
+            for pod_ip in node.instance_pod_ips.values():
+                if pod_ip:
+                    ready[pod_ip] = is_ready
+        return ready
+
+    def _classify_restartability(
+        self,
+        instance: Instance | ReadOnlyInstance | None,
+        scale_down_context: ScaleDownContext,
+        probe: dict[str, Any],
+    ) -> Restartability:
+        """Best-effort verdict for the status API (never used to plan)."""
+        node_ready: bool | None = None
+        try:
+            pod_ranks = TopologyResolver.pod_dp_ranks(instance)
+        except (ValueError, AttributeError):
+            pod_ranks = {}
+        affected = set(scale_down_context.hardware_affected_ranks)
+        hit = [pod_ip for pod_ip, ranks in pod_ranks.items() if ranks & affected]
+        if len(hit) == 1:
+            node_ready = probe["pod_node_ready"].get(hit[0])
+        return RestartabilityResolver.classify(scale_down_context, node_ready)
+
+    def _resolve_migration_context(
+        self,
+        instance: Instance | ReadOnlyInstance | None,
+        scale_down_context: ScaleDownContext,
+        probe: dict[str, Any] | None,
+    ) -> PodMigrationContext | None:
+        """Ask the planner whether this fault should be migrated instead of restarted.
+
+        Called while ``InstanceMetadata.lock`` is held, so it only reads the
+        already-captured instance object and the probe snapshot; every IO
+        lookup has happened before the lock was taken.
+        """
+        if probe is None or instance is None:
+            return None
+        instance_id = int(getattr(instance, "id", 0))
+        runtime = get_ft_runtime_store().get(instance_id)
+        # Record the verdict even when no plan is produced: a missing migration
+        # is only diagnosable if "would a restart have worked?" is visible.
+        restartability = self._classify_restartability(instance, scale_down_context, probe)
+        get_ft_runtime_store().transition(instance_id, restartability=restartability.value)
+        migration_plan = PodMigrationPlanner.plan(
+            instance,
+            scale_down_context,
+            self.config,
+            runtime=runtime,
+            node_ready_lookup=probe["pod_node_ready"].get,
+            delete_channel_available=probe["delete_channel_available"],
+        )
+        if migration_plan is None:
+            return None
+        with self.config_lock:
+            on_failure = self.config.fault_tolerance_config.pod_migration_config.on_failure
+        fallback_name = "DpScaleDownStrategy" if on_failure == "scale_down" else "InstanceReconfigurationStrategy"
+        return self._plan_pod_migration(migration_plan, fallback_name)
+
+    def _plan_pod_migration(self, migration_plan: PodMigrationPlan, fallback_name: str) -> PodMigrationContext:
+        """Close the restart gate, then package the migration context.
+
+        Ordering matters: the gate must already be closed when the strategy is
+        submitted, because a fault reported between planning and submission
+        would otherwise restart the very pod we are about to migrate off.
+        """
+        with self.config_lock:
+            migration_config = self.config.fault_tolerance_config.pod_migration_config
+        ttl_sec = gate_ttl_sec(migration_config)
+        instance_id = migration_plan.instance_id
+        RestartGate.block_pod(instance_id, migration_plan.source_pod, reason="pod_migration", ttl_sec=ttl_sec)
+        RestartGate.suppress_partial_loss(instance_id, ttl_sec=ttl_sec)
+        logger.warning(
+            "Instance %d: pod migration planned, source=%s ranks=%s target=%s ranks=%s (restart gate closed for %ss)",
+            instance_id,
+            migration_plan.source_pod,
+            migration_plan.source_ranks,
+            migration_plan.target_pod,
+            migration_plan.target_ranks,
+            int(ttl_sec),
+        )
+        return PodMigrationContext(
+            plan=migration_plan,
+            fallback_strategy=fallback_name,
+            fault_keys=migration_plan.fault_keys,
+        )
+
     def _is_superseded_instance(self, ins_id: int) -> bool:
         """True when assembler already created a newer instance id for the same job."""
         inst = InstanceManager().get_instance(ins_id)
@@ -1122,6 +1244,8 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
             has_fault = ins_metadata.fault_level != FaultLevel.HEALTHY
         scale_p2d_pending = self.get_pending_scale_p2d_nodes(ins_id) if has_fault else None
         scale_down_context = ScaleDownContext()
+        migration_probe: dict[str, Any] | None = None
+        migration_instance: Instance | ReadOnlyInstance | None = None
         if has_fault and not superseded:
             scale_down_context = self._build_scale_down_context(ins_id)
             if scale_down_context.already_removed_fault_keys:
@@ -1130,6 +1254,10 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                 if not (scale_down_context.hardware_fault_observed or scale_down_context.engine_fault_observed):
                     self._refresh_instance_fault_level(ins_id)
                     return
+            # Kubernetes lookups are done here, never under InstanceMetadata.lock.
+            migration_probe = self._build_migration_probe()
+            if migration_probe is not None:
+                migration_instance = InstanceManager().get_instance(ins_id)
 
         if not has_fault and not superseded:
             runtime = get_ft_runtime_store().get(ins_id)
@@ -1208,10 +1336,24 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                     "DpScaleDownStrategy",
                     "EngineFastRecoveryStrategy",
                     "EngineRelaunchStrategy",
+                    "PodMigrationStrategy",
                 }:
-                    from motor.controller.fault_tolerance.strategy import InstanceReconfigurationStrategy
+                    from motor.controller.fault_tolerance.strategy import (
+                        DpScaleDownStrategy,
+                        InstanceReconfigurationStrategy,
+                    )
 
-                    new_strategy_cls = InstanceReconfigurationStrategy
+                    # A failed migration must never retry itself: the source pod
+                    # is still there (or half-recycled) and the same evidence
+                    # would produce the same plan. Honour the configured
+                    # on_failure=scale_down escape hatch, otherwise escalate to
+                    # whole-instance reconfiguration.
+                    new_strategy_cls = (
+                        DpScaleDownStrategy
+                        if ins_metadata.prev_strategy_name == "PodMigrationStrategy"
+                        and ins_metadata.prev_strategy_fallback == "DpScaleDownStrategy"
+                        else InstanceReconfigurationStrategy
+                    )
                 elif self.config.fault_tolerance_config.enable_engine_relaunch:
                     from motor.controller.fault_tolerance.strategy import EngineRelaunchStrategy
 
@@ -1224,6 +1366,9 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                     if fault_level != FaultLevel.HEALTHY
                     else None
                 )
+                migration_context = self._resolve_migration_context(
+                    migration_instance, scale_down_context, migration_probe
+                )
                 plan = build_recovery_plan(
                     ins_id,
                     self.config,
@@ -1231,6 +1376,7 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                     generated_strategy_cls,
                     fault_level,
                     fault_code,
+                    migration_context=migration_context,
                 )
                 new_strategy_cls, strategy_context = plan.strategy, plan.context
                 if new_strategy_cls is None and plan.evidence.engine_fault_observed:
@@ -1278,7 +1424,9 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                 if not ins_metadata.prev_strategy_failed:
                     ins_metadata.recovery_plan_source = scale_down_context.source
                     ins_metadata.recovery_plan_strategy = new_strategy_cls.__name__
-                    ins_metadata.recovery_plan_fallback = "InstanceReconfigurationStrategy"
+                    ins_metadata.recovery_plan_fallback = getattr(
+                        strategy_context, "fallback_strategy", ""
+                    ) or "InstanceReconfigurationStrategy"
                 plan_started = True
 
         if plan_started:
@@ -1290,6 +1438,7 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
     def _complete_finished_strategy(self, ins_id: int, ins_metadata: InstanceMetadata) -> bool:
         """Finish one returned strategy before evaluating the next recovery round."""
         clear_software_faults = False
+        released_gate = False
         with ins_metadata.lock:
             strategy = ins_metadata.strategy
             future = ins_metadata.strategy_future
@@ -1302,6 +1451,11 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                 ins_metadata.strategy_fault_level.name,
             )
             completed_context = strategy.strategy_context
+            # A finished migration round owns the restart gate. Release it here
+            # as a safety net even if the strategy's own cleanup did not run
+            # (crashed thread, preemption): a gate left closed would suppress
+            # every later restart channel for this instance.
+            released_gate = isinstance(completed_context, PodMigrationContext)
             if ins_metadata.strategy_preempted:
                 ins_metadata.strategy_preempted = False
             else:
@@ -1309,7 +1463,8 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                 ins_metadata.prev_strategy_name = strategy.__class__.__name__
                 ins_metadata.prev_strategy_fallback = (
                     completed_context.fallback_strategy
-                    if ins_metadata.prev_strategy_failed and isinstance(completed_context, ScaleDownContext)
+                    if ins_metadata.prev_strategy_failed
+                    and isinstance(completed_context, (ScaleDownContext, PodMigrationContext))
                     else (
                         ins_metadata.recovery_plan_fallback
                         if ins_metadata.prev_strategy_failed
@@ -1320,9 +1475,12 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
                 if (
                     not ins_metadata.prev_strategy_failed
                     and not isinstance(strategy, ScaleP2DStrategy)
-                    and isinstance(completed_context, ScaleDownContext)
+                    and isinstance(completed_context, (ScaleDownContext, PodMigrationContext))
                     and completed_context.fault_keys
                 ):
+                    # Only a successful round acknowledges the hardware faults it
+                    # consumed: a failed one must stay visible so the next round
+                    # (reconfiguration / scale-down) still sees them.
                     ins_metadata.handled_hardware_faults.update(completed_context.fault_keys)
                 clear_software_faults = not ins_metadata.prev_strategy_failed
                 if clear_software_faults:
@@ -1335,6 +1493,8 @@ class FaultManager(_PersistenceMixin, _ResourceManagerMixin, ThreadSafeSingleton
 
         # These operations acquire FaultManager locks and must stay outside
         # InstanceMetadata.lock.
+        if released_gate:
+            RestartGate.clear(ins_id)
         if clear_software_faults:
             self._clear_software_faults(ins_id)
         with self.config_lock:

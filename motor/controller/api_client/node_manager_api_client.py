@@ -22,6 +22,18 @@ from motor.config.controller import ControllerConfig
 logger = get_logger(__name__)
 
 
+def build_client_args(node_mgr: NodeManagerInfo) -> dict[str, str]:
+    """Client kwargs for one NodeManager (address + mgmt TLS).
+
+    Shared with the pod-migration client: the migration endpoints live on the
+    same NodeManager and use the same transport as ``/node-manager/stop``.
+    """
+    return {
+        "address": format_address(node_mgr.pod_ip, node_mgr.port),
+        "tls_config": NodeManagerApiClient.tls_config,
+    }
+
+
 class NodeManagerStopStatus(str, Enum):
     """Outcome of POST ``/node-manager/stop``."""
 
@@ -242,8 +254,4 @@ class NodeManagerApiClient:
 
     @classmethod
     def _generate_client_args(cls, node_mgr: NodeManagerInfo) -> dict[str, str]:
-        client_ars = {
-            "address": format_address(node_mgr.pod_ip, node_mgr.port),
-            "tls_config": cls.tls_config,
-        }
-        return client_ars
+        return build_client_args(node_mgr)

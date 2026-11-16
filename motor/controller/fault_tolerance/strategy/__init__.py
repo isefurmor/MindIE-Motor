@@ -22,6 +22,7 @@ __all__ = [
     "DpScaleDownStrategy",
     "InstanceReconfigurationStrategy",
     "NmSuicideStrategy",
+    "PodMigrationStrategy",
 ]
 
 from .base import StrategyBase
@@ -33,3 +34,4 @@ from .dp_scale_down import DpScaleDownStrategy
 from .reconfiguration import InstanceReconfigurationStrategy
 from .fast_recovery import EngineFastRecoveryStrategy
 from .nm_suicide import NmSuicideStrategy
+from .pod_migration import PodMigrationStrategy

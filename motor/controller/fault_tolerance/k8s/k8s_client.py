@@ -9,6 +9,7 @@
 # See the Mulan PSL v2 for more details.
 
 from kubernetes import client, config
+from kubernetes.client.rest import ApiException
 
 from motor.common.logger import get_logger
 
@@ -87,3 +88,69 @@ class K8sClient:
     def is_available(self) -> bool:
         """Check if Kubernetes client is available and initialized"""
         return self.v1 is not None
+
+    def get_pod_name_by_pod_ip(self, pod_ip: str, namespace: str) -> str | None:
+        """Resolve ``10.0.0.4`` -> ``vllm-encode-3`` inside one namespace."""
+        if self.v1 is None or not namespace or not pod_ip:
+            return None
+        try:
+            pods = self.v1.list_namespaced_pod(namespace, field_selector="status.podIP=%s" % pod_ip)
+        except Exception as e:
+            logger.warning("Failed to resolve pod name for IP %s: %s", pod_ip, e)
+            return None
+        names = [
+            getattr(getattr(pod, "metadata", None), "name", "")
+            for pod in pods.items
+            if getattr(getattr(pod, "metadata", None), "name", "")
+        ]
+        if not names:
+            return None
+        if len(names) > 1:
+            logger.warning("Multiple pods share IP %s, using %s", pod_ip, names[0])
+        return names[0]
+
+    def get_pod(self, name: str, namespace: str):
+        """Return the Pod object, or None when it no longer exists."""
+        if self.v1 is None or not namespace or not name:
+            return None
+        try:
+            return self.v1.read_namespaced_pod(name, namespace)
+        except ApiException as e:
+            if e.status == 404:
+                return None
+            logger.warning("Failed to read pod %s/%s: %s", namespace, name, e)
+            return None
+        except Exception as e:
+            logger.warning("Failed to read pod %s/%s: %s", namespace, name, e)
+            return None
+
+    def patch_pod_annotation(self, name: str, key: str, value: str, namespace: str) -> bool:
+        """Merge-patch one annotation on a pod.
+
+        Returns True when the patch was applied or the pod is already gone
+        (404 is success: the desired end state is "pod not present"). Raises
+        :class:`PermissionDenied` on 403 so the caller can fail fast instead of
+        retrying a permission error until the delete budget expires.
+        """
+        if self.v1 is None:
+            raise PermissionDenied("kubernetes client is unavailable")
+        if not namespace or not name:
+            raise PermissionDenied("pod namespace/name is unavailable")
+        body = {"metadata": {"annotations": {key: value}}}
+        try:
+            self.v1.patch_namespaced_pod(name=name, namespace=namespace, body=body)
+            return True
+        except ApiException as e:
+            if e.status == 404:
+                return True
+            if e.status in (401, 403):
+                raise PermissionDenied("not allowed to patch pod %s/%s: %s" % (namespace, name, e.reason)) from e
+            logger.error("Failed to patch pod %s/%s annotation %s: %s", namespace, name, key, e)
+            return False
+        except Exception as e:
+            logger.error("Failed to patch pod %s/%s annotation %s: %s", namespace, name, key, e)
+            return False
+
+
+class PermissionDenied(RuntimeError):
+    """The Controller ServiceAccount may not patch pods (RBAC gap)."""

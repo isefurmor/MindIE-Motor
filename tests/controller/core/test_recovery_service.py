@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 from motor.common.alarm.enums import Category, Cleared
 from motor.common.alarm.precision_issue_alarm import PRECISION_ISSUE_ALARM_ID, PrecisionIssueAlarm
 from motor.common.alarm.record import Record
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.core.recovery_service import (
     complete_precision_pd_group_recovery,
     terminate_instance_for_recovery,
@@ -161,3 +162,63 @@ def test_complete_recovery_skips_clear_when_terminate_fails(
     assert outcome.terminated is False
     observability.add_alarm.assert_not_called()
     mock_coord.notify_precision_alarm_cleared.assert_not_called()
+
+
+@patch("motor.controller.core.recovery_service.NodeManagerApiClient")
+@patch("motor.controller.core.recovery_service.InstanceManager")
+def test_recovery_skips_restart_gated_pods(mock_im_cls, mock_nm) -> None:
+    """A migrating pod must not be stopped by the C1 reconfiguration channel."""
+    RestartGate.reset()
+    im = MagicMock()
+    mock_im_cls.return_value = im
+    instance = MagicMock()
+    im.get_instance.return_value = instance
+    gated, healthy = MagicMock(), MagicMock()
+    gated.pod_ip = "10.0.0.4"
+    healthy.pod_ip = "10.0.0.1"
+    instance.get_node_managers.return_value = [healthy, gated]
+    mock_nm.stop.return_value = True
+    RestartGate.block_pod(7, "10.0.0.4", reason="pod_migration", ttl_sec=60)
+
+    try:
+        assert terminate_instance_for_recovery(7, "probe failed") is True
+        mock_nm.stop.assert_called_once_with(healthy)
+    finally:
+        RestartGate.reset()
+
+
+@patch("motor.controller.core.recovery_service.NodeManagerApiClient")
+@patch("motor.controller.core.recovery_service.InstanceManager")
+def test_recovery_returns_false_when_every_pod_is_gated(mock_im_cls, mock_nm) -> None:
+    RestartGate.reset()
+    im = MagicMock()
+    mock_im_cls.return_value = im
+    instance = MagicMock()
+    im.get_instance.return_value = instance
+    gated = MagicMock()
+    gated.pod_ip = "10.0.0.4"
+    instance.get_node_managers.return_value = [gated]
+    RestartGate.block_pod(7, "10.0.0.4", reason="pod_migration", ttl_sec=60)
+
+    try:
+        assert terminate_instance_for_recovery(7, "probe failed") is False
+        mock_nm.stop.assert_not_called()
+    finally:
+        RestartGate.reset()
+
+
+@patch("motor.controller.core.recovery_service.NodeManagerApiClient")
+@patch("motor.controller.core.recovery_service.InstanceManager")
+def test_recovery_keeps_stopping_when_gate_is_clear(mock_im_cls, mock_nm) -> None:
+    RestartGate.reset()
+    im = MagicMock()
+    mock_im_cls.return_value = im
+    instance = MagicMock()
+    im.get_instance.return_value = instance
+    nm = MagicMock()
+    nm.pod_ip = "10.0.0.4"
+    instance.get_node_managers.return_value = [nm]
+    mock_nm.stop.return_value = True
+
+    assert terminate_instance_for_recovery(7, "probe failed") is True
+    mock_nm.stop.assert_called_once_with(nm)

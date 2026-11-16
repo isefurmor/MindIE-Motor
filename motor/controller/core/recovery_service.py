@@ -20,6 +20,7 @@ from motor.common.logger import get_logger
 from motor.controller.api_client import NodeManagerApiClient
 from motor.controller.api_client.coordinator_api_client import CoordinatorApiClient
 from motor.controller.core.instance_manager import InstanceManager
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.observability.observability import Observability
 
 logger = get_logger(__name__)
@@ -53,7 +54,26 @@ def terminate_instance_for_recovery(instance_id: int, reason: str) -> bool:
         logger.error("Recovery: instance %s missing after separate_instance", instance_id)
         return False
     ok = True
-    for node_mgr in instance.get_node_managers():
+    node_managers = instance.get_node_managers()
+    targets = [nm for nm in node_managers if not RestartGate.is_blocked(instance_id, nm.pod_ip)]
+    if not targets:
+        # A filtered-empty target list means "every pod is vetoed". Reporting
+        # success here would let the state machine believe the instance was
+        # restarted while nothing happened.
+        logger.warning(
+            "Recovery: instance %s has no stoppable pod (all restart-gated), reason=%s",
+            instance_id,
+            reason,
+        )
+        return False
+    if len(targets) != len(node_managers):
+        logger.warning(
+            "Recovery: instance %s skips %d restart-gated pod(s), reason=%s",
+            instance_id,
+            len(node_managers) - len(targets),
+            reason,
+        )
+    for node_mgr in targets:
         ok = NodeManagerApiClient.stop(node_mgr) and ok
     return ok
 

@@ -3549,3 +3549,155 @@ def test_empty_shell_scale_up_clears_reservation_when_submit_fails(fault_manager
     assert metadata.strategy is None
     assert metadata.strategy_future is None
     assert metadata.recovery_plan_source == "kept"
+
+
+def _mk_migration_context(instance_id=1, job_name="job1"):
+    from motor.controller.fault_tolerance.pod_migration import (
+        PodMigrationContext,
+        PodMigrationPlan,
+    )
+
+    plan = PodMigrationPlan(
+        instance_id=instance_id,
+        job_name=job_name,
+        source_pod="192.168.1.1",
+        source_ranks=(1,),
+        target_pod="192.168.1.2",
+        target_ranks=(0,),
+        fault_keys=("hw-192.168.1.1",),
+        fault_type="pod-failed",
+        reason="test",
+    )
+    return PodMigrationContext(
+        plan=plan,
+        fallback_strategy="InstanceReconfigurationStrategy",
+        fault_keys=plan.fault_keys,
+    )
+
+
+def test_migration_plan_takes_priority_over_legacy_strategies(fault_manager_with_instances):
+    """A planner verdict wins over whatever build_recovery_plan would pick."""
+    from motor.controller.fault_tolerance.pod_migration import PodMigrationPlan, PodMigrationContext
+    from motor.controller.fault_tolerance.restart_gate import RestartGate
+    from motor.controller.fault_tolerance.strategy import PodMigrationStrategy
+
+    manager = fault_manager_with_instances
+    manager.config.fault_tolerance_config.pod_migration_config.enable_pod_migration = True
+    metadata = manager.instances[1]
+    metadata.fault_level = FaultLevel.L2
+    metadata.fault_code = 0x2000
+    metadata.prev_strategy_failed = False
+    metadata.prev_strategy_name = ""
+    metadata.strategy = None
+
+    plan = PodMigrationPlan(
+        instance_id=1,
+        job_name="job1",
+        source_pod="192.168.1.1",
+        source_ranks=(1,),
+        target_pod="192.168.1.2",
+        target_ranks=(0,),
+        fault_keys=("hw-192.168.1.1",),
+        fault_type="pod-failed",
+        reason="test",
+    )
+    instance = _mk_active_instance(1, "job1")
+    core_instance_manager = _mk_core_im(instance)
+
+    with (
+        patch(_CORE_IM, return_value=core_instance_manager),
+        patch(_FAULT_MGR_IM, return_value=core_instance_manager),
+        patch("motor.controller.fault_tolerance.fault_manager.PodMigrationPlanner") as planner_cls,
+        patch.object(manager.executor, "submit") as submit,
+    ):
+        planner_cls.plan.return_value = plan
+        manager._process_instance_strategy(1)
+
+    submit.assert_called_once()
+    assert isinstance(metadata.strategy, PodMigrationStrategy)
+    context = metadata.strategy.strategy_context
+    assert isinstance(context, PodMigrationContext)
+    assert context.plan.source_pod == "192.168.1.1"
+    # D0: the gate must already be closed when the strategy was submitted
+    assert RestartGate.blocked_pods(1) == ["192.168.1.1"]
+    assert RestartGate.partial_loss_suppressed(1) is True
+    RestartGate.clear(1)
+
+
+def test_migration_success_accounts_handled_faults_and_releases_gate(fault_manager_with_instances):
+    """A successful round acknowledges the migrated hardware faults (I5) and
+    the completion path releases the restart gate as the safety net."""
+    from motor.controller.fault_tolerance.restart_gate import RestartGate
+    from motor.controller.fault_tolerance.strategy import PodMigrationStrategy
+
+    manager = fault_manager_with_instances
+    strategy = PodMigrationStrategy()
+    strategy.bind_context(_mk_migration_context())
+    metadata = manager.instances[1]
+    metadata.strategy = strategy
+    metadata.strategy_fault_level = FaultLevel.L2
+    metadata.prev_strategy_failed = True
+    RestartGate.reset()
+    RestartGate.block_pod(1, "192.168.1.1", reason="pod_migration", ttl_sec=600)
+    RestartGate.suppress_partial_loss(1, ttl_sec=600)
+
+    with (
+        patch.object(strategy, "is_finished", return_value=True),
+        patch.object(strategy, "is_failed", return_value=False),
+        patch("motor.controller.fault_tolerance.fault_manager.InstanceManager") as mock_im_class,
+        patch.object(manager, "_clear_software_faults") as mock_clear,
+        patch.object(manager, "_refresh_instance_fault_level"),
+    ):
+        mock_im_class.return_value = MagicMock()
+        manager._process_instance_strategy(1)
+
+    assert metadata.prev_strategy_failed is False
+    assert metadata.strategy is None
+    assert "hw-192.168.1.1" in metadata.handled_hardware_faults
+    mock_clear.assert_called_once()
+    assert RestartGate.blocked_pods(1) == []
+    assert RestartGate.partial_loss_suppressed(1) is False
+    RestartGate.reset()
+
+
+def test_migration_failure_keeps_faults_visible_and_escalates(fault_manager_with_instances):
+    """I5: a failed round must NOT consume the hardware faults, and the next
+    round escalates away from migration (never retry the same plan)."""
+    from motor.controller.fault_tolerance.restart_gate import RestartGate
+    from motor.controller.fault_tolerance.strategy import PodMigrationStrategy
+
+    manager = fault_manager_with_instances
+    strategy = PodMigrationStrategy()
+    strategy.bind_context(_mk_migration_context())
+    metadata = manager.instances[1]
+    metadata.strategy = strategy
+    metadata.strategy_fault_level = FaultLevel.L2
+    metadata.prev_strategy_failed = False
+    metadata.fault_level = FaultLevel.L2
+    metadata.fault_code = 0x2000
+    RestartGate.reset()
+
+    with (
+        patch.object(strategy, "is_finished", return_value=True),
+        patch.object(strategy, "is_failed", return_value=True),
+        patch("motor.controller.fault_tolerance.fault_manager.InstanceManager") as mock_im_class,
+        patch.object(manager, "_clear_software_faults") as mock_clear,
+        patch.object(manager, "_refresh_instance_fault_level"),
+        patch.object(manager, "_build_scale_down_context", return_value=ScaleDownContext()),
+    ):
+        mock_im_class.return_value = MagicMock()
+        # first round: reap the failed migration
+        manager._process_instance_strategy(1)
+        assert metadata.strategy is None
+        # second round: plan the fallback
+        with patch.object(manager.executor, "submit") as submit:
+            manager._process_instance_strategy(1)
+
+    assert metadata.prev_strategy_failed is True
+    assert metadata.prev_strategy_name == "PodMigrationStrategy"
+    assert metadata.prev_strategy_fallback == "InstanceReconfigurationStrategy"
+    assert "hw-192.168.1.1" not in metadata.handled_hardware_faults
+    mock_clear.assert_not_called()
+    submit.assert_called_once()
+    assert isinstance(metadata.strategy, InstanceReconfigurationStrategy)
+    RestartGate.reset()

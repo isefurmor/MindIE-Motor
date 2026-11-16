@@ -45,6 +45,7 @@ from motor.controller.core.instance_manager import InstanceManager
 from motor.controller.fault_tolerance.fault_manager import FaultManager
 from motor.controller.fault_tolerance.dp_scale_down import FtPhase, FtRuntime, get_ft_runtime_store
 from motor.controller.fault_tolerance.fault_types import FaultInfo
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.core.recovery_service import (
     complete_precision_pd_group_recovery,
     is_precision_raise_alarm,
@@ -101,6 +102,10 @@ class ControllerAPI:
         self.enable_fault_tolerance = config.fault_tolerance_config.enable_fault_tolerance
         self.enable_dp_scale_down = config.fault_tolerance_config.enable_dp_scale_down
         self.enable_dp_scale_up = config.fault_tolerance_config.enable_dp_scale_up
+        # The FT status endpoint must stay readable for a migration-only
+        # deployment: without it the MIGRATING/WAITING_REBUILD phases are
+        # unobservable on the server.
+        self.enable_pod_migration = config.fault_tolerance_config.pod_migration_config.enable_pod_migration
         self.observability_api_host = host if host is not None else config.api_config.controller_api_host
         self.observability_api_port = config.api_config.observability_api_port
         self.observability_tls_config = config.observability_tls_config
@@ -177,6 +182,10 @@ class ControllerAPI:
             self.enable_fault_tolerance = config.fault_tolerance_config.enable_fault_tolerance
             self.enable_dp_scale_down = config.fault_tolerance_config.enable_dp_scale_down
             self.enable_dp_scale_up = config.fault_tolerance_config.enable_dp_scale_up
+            # The FT status endpoint must stay readable for a migration-only
+            # deployment: without it the MIGRATING/WAITING_REBUILD phases are
+            # unobservable on the server.
+            self.enable_pod_migration = config.fault_tolerance_config.pod_migration_config.enable_pod_migration
             self.precision_auto_recovery_enabled = config.precision_auto_recovery_enabled
 
             logger.info("ControllerAPI configuration updated (runtime changes may require restart)")
@@ -297,7 +306,7 @@ class ControllerAPI:
     async def _get_fault_tolerance_status(self, request: Request) -> dict:
         """Return all DP scale-down runtimes or one selected instance."""
         raw_instance_id = request.query_params.get("instance_id")
-        if not self.enable_fault_tolerance or not self.enable_dp_scale_down:
+        if not self.enable_fault_tolerance or not (self.enable_dp_scale_down or self.enable_pod_migration):
             return format_success_response(data={"phase": FtPhase.DISABLED.value, "instances": []})
 
         store = get_ft_runtime_store()
@@ -312,7 +321,14 @@ class ControllerAPI:
                         endpoint.id for endpoint in instance.get_all_endpoints(include_headless=False)
                     ),
                 ).to_dict()
-            return format_success_response(data={"instances": [statuses[key] for key in sorted(statuses)]})
+            return format_success_response(
+                data={
+                    "instances": [statuses[key] for key in sorted(statuses)],
+                    # "Who is holding the restart back?" answered directly:
+                    # an instance missing from this map has no closed gate.
+                    "restart_gate": RestartGate.snapshot(),
+                }
+            )
         try:
             instance_id = int(raw_instance_id)
         except (TypeError, ValueError) as e:
@@ -332,6 +348,10 @@ class ControllerAPI:
                     endpoint.id for endpoint in instance.get_all_endpoints(include_headless=False)
                 ),
             ).to_dict()
+        runtime["restart_gate"] = RestartGate.snapshot().get(
+            str(instance_id),
+            {"blocked_pods": [], "partial_loss_suppressed": False},
+        )
         return format_success_response(data=runtime)
 
     def _require_dp_scale_down(self) -> None:

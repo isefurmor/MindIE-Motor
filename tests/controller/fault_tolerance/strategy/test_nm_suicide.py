@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from motor.common.resources.instance import NodeManagerInfo
 from motor.controller.api_client.node_manager_api_client import NodeManagerStopStatus
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.fault_tolerance.strategy.nm_suicide import NmSuicideStrategy
 
 
@@ -91,3 +92,30 @@ def test_execute_marks_failed_when_stop_is_rejected():
 
     assert strategy.is_finished()
     assert strategy.is_failed()
+
+
+def test_execute_abandons_when_a_pod_is_restart_gated():
+    """C5 semantics is all-or-nothing: skipping only the gated pod would leave
+    a split collective group, so the whole strategy must stand down.
+    """
+    inst = _instance(instance_id=1)
+    gated = NodeManagerInfo(pod_ip="10.0.0.9", port="1026")
+    inst.get_node_managers.return_value = [
+        NodeManagerInfo(pod_ip="10.0.0.1", port="1026"),
+        gated,
+    ]
+    RestartGate.reset()
+    RestartGate.block_pod(1, "10.0.0.9", reason="pod_migration", ttl_sec=60)
+    try:
+        with (
+            patch("motor.controller.fault_tolerance.strategy.nm_suicide.InstanceManager") as mock_im_cls,
+            patch("motor.controller.fault_tolerance.strategy.nm_suicide.NodeManagerApiClient") as mock_client,
+        ):
+            mock_im_cls.return_value.get_instance.return_value = inst
+            mock_im_cls.return_value.get_instance_by_job_name.return_value = inst
+            NmSuicideStrategy().execute(1)
+
+        mock_client.stop.assert_not_called()
+        mock_client.stop_status.assert_not_called()
+    finally:
+        RestartGate.reset()

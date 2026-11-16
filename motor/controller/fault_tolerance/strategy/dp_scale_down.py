@@ -502,22 +502,8 @@ class DpScaleDownStrategy(_EngineFtStrategyBase):
         return None
 
     def _roster_ranks_present(self, instance: Any, wanted_ranks: list[int]) -> tuple[bool, list[int], list[int]]:
-        """Return (all_present, missing_ranks, not_normal_ranks) from live roster.
-
-        Presence = joiner registered + hb. NORMAL is post-commit / often post-scale.
-        ``not_normal`` is logged for diagnostics only.
-        """
-        from motor.common.resources.endpoint import EndpointStatus
-
-        registered = {nm.pod_ip for nm in instance.get_node_managers()}
-        by_id: dict[int, Any] = {}
-        for ep in self._iter_raw_endpoints(instance):
-            if ep.ip not in registered:
-                continue
-            by_id[int(ep.id)] = ep
-        missing = [r for r in wanted_ranks if r not in by_id]
-        not_normal = [r for r in wanted_ranks if r in by_id and by_id[r].status != EndpointStatus.NORMAL]
-        return (not missing), missing, not_normal
+        """Delegate to the shared topology resolver (also used by pod migration)."""
+        return TopologyResolver.roster_ranks_present(instance, wanted_ranks)
 
     def _wait_joiner_ranks_present(
         self,
@@ -1435,21 +1421,8 @@ class DpScaleDownStrategy(_EngineFtStrategyBase):
 
     @staticmethod
     def _iter_raw_endpoints(instance: Any):
-        """Yield every endpoint from ``instance.endpoints`` (incl. headless).
-
-        Do not use ``get_all_endpoints()`` here: when ``enable_multi_endpoints``
-        is false that helper only returns id==0 per Pod and hides ranks 8–15.
-        """
-        endpoints = getattr(instance, "endpoints", None)
-        if not isinstance(endpoints, dict):
-            return
-        for pod_endpoints in endpoints.values():
-            if not isinstance(pod_endpoints, dict):
-                continue
-            for endpoint in pod_endpoints.values():
-                if getattr(endpoint, "id", None) is None:
-                    continue
-                yield endpoint
+        """Delegate: iterate ``instance.endpoints`` including multi-endpoint ranks."""
+        return TopologyResolver.iter_raw_endpoints(instance)
 
     def _withdraw_kill_and_wait_scale_down(
         self,

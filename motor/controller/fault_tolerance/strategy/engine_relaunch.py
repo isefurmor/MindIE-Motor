@@ -39,6 +39,7 @@ from enum import Enum
 from motor.common.logger import get_logger
 from motor.common.resources import InsStatus
 from motor.controller.api_client.node_manager_api_client import NodeManagerApiClient
+from motor.controller.fault_tolerance.restart_gate import RestartGate
 from motor.controller.fault_tolerance.strategy.base import StrategyBase
 
 logger = get_logger(__name__)
@@ -173,6 +174,10 @@ class EngineRelaunchStrategy(StrategyBase):
 
             all_normal = True
             for node_mgr in list(instance.get_node_managers()):
+                if RestartGate.is_blocked(instance_id, node_mgr.pod_ip):
+                    # It was not dispatched, so its state is not part of this
+                    # relaunch round and must not fail the poll.
+                    continue
                 try:
                     # relaxed: "no endpoint ABNORMAL" — a freshly relaunched
                     # engine reports INITIAL while loading its model, which
@@ -223,6 +228,11 @@ class EngineRelaunchStrategy(StrategyBase):
             self.context.instance_id,
         )
         for node_mgr in self.context.node_managers:
+            if RestartGate.is_blocked(self.context.instance_id, node_mgr.pod_ip):
+                # Never abort a gated pod: abort unfreezes the suicide counter,
+                # which is exactly the container restart the gate forbids.
+                logger.info("Node manager %s restart-gated, abort skipped", node_mgr.pod_ip)
+                continue
             if (self.context.dispatch_results or {}).get(node_mgr.pod_ip, False):
                 logger.info(
                     "Node manager %s already relaunching (restart dispatched), keeping its freeze", node_mgr.pod_ip
@@ -244,7 +254,25 @@ class EngineRelaunchStrategy(StrategyBase):
         or None when the probe found a NodeManager unreachable (nothing was
         dispatched — the whole instance escalates for consistency).
         """
-        node_managers = list(self.context.node_managers)
+        node_managers = [
+            node_mgr
+            for node_mgr in self.context.node_managers
+            if not RestartGate.is_blocked(self.context.instance_id, node_mgr.pod_ip)
+        ]
+        if len(node_managers) != len(self.context.node_managers):
+            logger.warning(
+                "Instance %d: %d pod(s) restart-gated, excluded from engine relaunch dispatch",
+                self.context.instance_id,
+                len(self.context.node_managers) - len(node_managers),
+            )
+        if not node_managers:
+            # Nothing left to relaunch. Report failure instead of a fake success
+            # so the caller keeps escalating (the aborts below are gated too).
+            logger.error(
+                "Instance %d: engine relaunch has no eligible pod (all restart-gated)",
+                self.context.instance_id,
+            )
+            return None
         if probe_first:
             node_managers = self._probe_reachable(node_managers)
             if node_managers is None:
@@ -275,9 +303,16 @@ class EngineRelaunchStrategy(StrategyBase):
         return results
 
     def _probe_reachable(self, node_managers: list) -> list | None:
-        """Return the reachable subset after retries; None when any is unreachable."""
+        """Return the reachable subset after retries; None when any is unreachable.
+
+        Restart-gated pods are filtered out first: an unreachable gated pod must
+        not escalate the instance to container restart — that is the very
+        restart the gate exists to prevent.
+        """
+        instance_id = self.context.instance_id
+        eligible = [node_mgr for node_mgr in node_managers if not RestartGate.is_blocked(instance_id, node_mgr.pod_ip)]
         reachable = []
-        for node_mgr in node_managers:
+        for node_mgr in eligible:
             probed = False
             for attempt in range(1, self.engine_relaunch_dispatch_retries + 1):
                 if self._any_event_set():

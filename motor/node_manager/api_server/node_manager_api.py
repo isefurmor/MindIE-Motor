@@ -31,6 +31,10 @@ from motor.common.logger import ApiAccessFilter, get_logger
 from motor.common.resources.http_msg_spec import StartCmdMsg
 from motor.node_manager.core.register_manager import RegisterManager
 from motor.node_manager.core.daemon import Daemon, EngineRestartInProgressError, EngineRestartParamError
+from motor.node_manager.core.services.migration.service import (
+    MigrationRequestError,
+    get_migration_service,
+)
 from motor.node_manager.core.api_ready_event import clear_api_ready, mark_api_ready, wait_until_api_ready
 from motor.common.resources.instance import PDRole
 from motor.common.utils.snapshot_utils import is_restored_from_host_side_snapshot
@@ -249,6 +253,47 @@ async def fault_tolerance_kill_workers(request: Request):
             detail="Engine FT kill-workers failed",
         ) from err
     return result
+
+
+@app.post("/node-manager/migration")
+async def migration_create(request: Request):
+    """Start migrating this Pod's DP ranks to a surviving Pod.
+
+    The body is the Controller contract (``MigrationRequest.to_payload``).
+    ``request_id`` is the idempotency key, so a retried POST returns the
+    existing task instead of starting a second migration.
+    """
+    payload = await _parse_ft_payload(request, "migration create")
+    try:
+        # The placeholder body blocks for its delay inside a worker thread, so
+        # the event loop keeps serving status polls while it runs.
+        return await asyncio.to_thread(get_migration_service().create, payload)
+    except MigrationRequestError as err:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(err)) from err
+    except Exception as err:
+        logger.error("Failed to create migration task: %s", err)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Migration create failed",
+        ) from err
+
+
+@app.get("/node-manager/migration/{migration_id}")
+async def migration_status(migration_id: str):
+    """Return one migration task state for Controller polling."""
+    snapshot = get_migration_service().get(migration_id)
+    if snapshot is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown migration id")
+    return snapshot
+
+
+@app.post("/node-manager/migration/{migration_id}/cancel")
+async def migration_cancel(migration_id: str):
+    """Cancel one migration task. A terminal task keeps its final state."""
+    snapshot = get_migration_service().cancel(migration_id)
+    if snapshot is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown migration id")
+    return snapshot
 
 
 @app.post("/node-manager/start")

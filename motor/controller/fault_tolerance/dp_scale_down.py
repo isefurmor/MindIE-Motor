@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import copy
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any
 
 from motor.common.logger import get_logger
+from motor.common.resources.endpoint import EndpointStatus
 from motor.controller.fault_tolerance.fault_types import parse_npu_chip_ids
 
 
@@ -37,6 +39,12 @@ class FtPhase(str, Enum):
     SCALED_DOWN_RUNNING = "SCALED_DOWN_RUNNING"
     WARMING_UP = "WARMING_UP"
     RECONFIGURING = "RECONFIGURING"
+    # Faulty-pod data migration transaction (3.2). Rank slots are carried in
+    # ``pending_removed_ranks`` exactly like scale-down, so alive_dp_ranks
+    # stays correct without new bookkeeping.
+    MIGRATING = "MIGRATING"
+    RECYCLING_POD = "RECYCLING_POD"
+    WAITING_REBUILD = "WAITING_REBUILD"
 
 
 @dataclass
@@ -173,6 +181,25 @@ class FtRuntime:
     # until the next scale-down or a whole-instance restart clears it.
     dp_master_rank: int | None = None
     dp_master_ip: str | None = None
+    # Faulty-pod migration transaction. Only ids/timestamps live here; the
+    # source and target are pod IPs because Motor never stores pod names.
+    migration_id: str = ""
+    migration_source_pod: str = ""
+    migration_target_pod: str = ""
+    migration_started_at: float | None = None
+    # "stub" / "native" as reported by NodeManager. Display only: it must not
+    # change any decision (see R8), so it is not a durable field.
+    migration_mode: str = ""
+    # rank -> last dispatch timestamp. The only brake against a delete-rebuild
+    # loop, and it survives pod replacement because it is instance scoped.
+    migration_attempts: dict[str, float] = field(default_factory=dict)
+    # Rebuild pending but the instance still serves on the surviving ranks.
+    degraded: bool = False
+    # Last restart verdict for the current hardware evidence
+    # (RESTARTABLE / NOT_RESTARTABLE_LOCAL / NOT_RESTARTABLE_GLOBAL / UNKNOWN).
+    # Observability only: it exists so "why was this Pod migrated (or not)"
+    # can be answered from the status API instead of from logs.
+    restartability: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
@@ -184,6 +211,9 @@ class FtRuntime:
                 FtPhase.NORMAL,
                 FtPhase.SCALED_DOWN_RUNNING,
                 FtPhase.WARMING_UP,
+                FtPhase.MIGRATING,
+                FtPhase.RECYCLING_POD,
+                FtPhase.WAITING_REBUILD,
             }
             and self.serving_published
         )
@@ -201,6 +231,11 @@ class FtRuntimeStore:
         "reconfiguration_dispatched",
         "dp_master_rank",
         "dp_master_ip",
+        "migration_id",
+        "migration_source_pod",
+        "migration_target_pod",
+        "migration_started_at",
+        "migration_attempts",
     }
     _COMMITTED_PHASES = {FtPhase.POST_SCALE_CLEANUP, FtPhase.SCALED_DOWN_RUNNING}
     _INCOMPLETE_PHASES = {
@@ -209,6 +244,9 @@ class FtRuntimeStore:
         FtPhase.SCALING_DOWN,
         FtPhase.RECONFIGURING,
         FtPhase.WARMING_UP,
+        FtPhase.MIGRATING,
+        FtPhase.RECYCLING_POD,
+        FtPhase.WAITING_REBUILD,
     }
 
     def __init__(self) -> None:
@@ -285,6 +323,16 @@ class FtRuntimeStore:
                     payload["dp_master_rank"] = runtime.dp_master_rank
                 if runtime.dp_master_ip:
                     payload["dp_master_ip"] = runtime.dp_master_ip
+                if runtime.migration_id:
+                    payload["migration_id"] = runtime.migration_id
+                if runtime.migration_source_pod:
+                    payload["migration_source_pod"] = runtime.migration_source_pod
+                if runtime.migration_target_pod:
+                    payload["migration_target_pod"] = runtime.migration_target_pod
+                if runtime.migration_started_at is not None:
+                    payload["migration_started_at"] = runtime.migration_started_at
+                if runtime.migration_attempts:
+                    payload["migration_attempts"] = dict(runtime.migration_attempts)
                 out[str(instance_id)] = payload
             return out
 
@@ -324,6 +372,8 @@ class FtRuntimeStore:
                     interrupted[instance_id] = fallback
                     if phase == FtPhase.WARMING_UP:
                         error = "controller restarted during DP scale-up; original fallback required"
+                    elif phase in _MIGRATION_PHASES:
+                        error = "controller restarted during pod data migration; original fallback required"
                     else:
                         error = "controller restarted during DP scale-down; original fallback required"
                 else:
@@ -345,6 +395,11 @@ class FtRuntimeStore:
                     last_error=error,
                     dp_master_rank=dp_master_rank,
                     dp_master_ip=dp_master_ip,
+                    migration_id=str(raw.get("migration_id", "") or ""),
+                    migration_source_pod=str(raw.get("migration_source_pod", "") or ""),
+                    migration_target_pod=str(raw.get("migration_target_pod", "") or ""),
+                    migration_started_at=self._restore_optional_float(raw.get("migration_started_at")),
+                    migration_attempts=self._restore_attempts(raw.get("migration_attempts")),
                 )
             except (TypeError, ValueError, AttributeError) as error:
                 logger.warning("Ignoring invalid persisted FT runtime %s: %s", raw_id, error)
@@ -376,6 +431,47 @@ class FtRuntimeStore:
             raise ValueError("dp_master_ip must be a string")
         return raw
 
+    @staticmethod
+    def _restore_optional_float(raw: Any) -> float | None:
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        return float(raw)
+
+    @staticmethod
+    def _restore_attempts(raw: Any) -> dict[str, float]:
+        if not isinstance(raw, dict):
+            return {}
+        attempts: dict[str, float] = {}
+        for rank, dispatched_at in raw.items():
+            if isinstance(dispatched_at, bool) or not isinstance(dispatched_at, (int, float)):
+                continue
+            attempts[str(rank)] = float(dispatched_at)
+        return attempts
+
+    def bump_migration_attempt(self, instance_id: int, rank: int) -> int:
+        """Record one migration dispatch for ``rank`` and return attempts in the window."""
+        with self._lock:
+            runtime = self._instances.setdefault(instance_id, FtRuntime(instance_id=instance_id))
+            attempts = dict(runtime.migration_attempts)
+            attempts[str(rank)] = time.time()
+            runtime.migration_attempts = attempts
+        if self._persist_callback is not None:
+            self._persist_callback()
+        return len(attempts)
+
+    def migration_attempts_in_window(self, instance_id: int, window_sec: int, now: float | None = None) -> int:
+        """Count dispatches for the migration attempts inside ``window_sec``."""
+        current = time.time() if now is None else now
+        with self._lock:
+            runtime = self._instances.get(instance_id)
+            if runtime is None:
+                return 0
+            return sum(
+                1 for dispatched_at in runtime.migration_attempts.values() if current - dispatched_at <= window_sec
+            )
+
     def mark_serving_published(self, instance_ids: set[int]) -> None:
         """Atomically converge serving publication without overwriting a newer FT phase."""
         with self._lock:
@@ -385,6 +481,9 @@ class FtRuntimeStore:
                     FtPhase.NORMAL,
                     FtPhase.SCALED_DOWN_RUNNING,
                     FtPhase.WARMING_UP,
+                    FtPhase.MIGRATING,
+                    FtPhase.RECYCLING_POD,
+                    FtPhase.WAITING_REBUILD,
                 }:
                     continue
                 runtime.serving_published = True
@@ -474,6 +573,41 @@ class TopologyResolver:
                 result[pod_ip] = ranks
         return result
 
+    @staticmethod
+    def iter_raw_endpoints(instance: Any):
+        """Yield every endpoint from ``instance.endpoints`` (incl. headless).
+
+        Do not use ``get_all_endpoints()`` here: when ``enable_multi_endpoints``
+        is false that helper only returns id==0 per Pod and hides ranks 8–15.
+        """
+        endpoints = getattr(instance, "endpoints", None)
+        if not isinstance(endpoints, dict):
+            return
+        for pod_endpoints in endpoints.values():
+            if not isinstance(pod_endpoints, dict):
+                continue
+            for endpoint in pod_endpoints.values():
+                if getattr(endpoint, "id", None) is None:
+                    continue
+                yield endpoint
+
+    @classmethod
+    def roster_ranks_present(cls, instance: Any, wanted_ranks: list[int]) -> tuple[bool, list[int], list[int]]:
+        """Return (all_present, missing_ranks, not_normal_ranks) from the live roster.
+
+        Presence = joiner registered + hb. NORMAL is post-commit / often
+        post-scale, so ``not_normal`` is diagnostics only.
+        """
+        registered = {nm.pod_ip for nm in instance.get_node_managers()}
+        by_id: dict[int, Any] = {}
+        for endpoint in cls.iter_raw_endpoints(instance):
+            if endpoint.ip not in registered:
+                continue
+            by_id[int(endpoint.id)] = endpoint
+        missing = [rank for rank in wanted_ranks if rank not in by_id]
+        not_normal = [rank for rank in wanted_ranks if rank in by_id and by_id[rank].status != EndpointStatus.NORMAL]
+        return (not missing), missing, not_normal
+
     @classmethod
     def expand_problem_pod_ranks(cls, instance: Any, seed_ranks: set[int]) -> set[int]:
         """Expand seed ranks to every original DP rank on any touched Pod."""
@@ -546,6 +680,15 @@ _PARTIAL_LOSS_TRANSACTION_PHASES = {
     FtPhase.WAITING_ENGINE_FAULT.value,
     FtPhase.SCALING_DOWN.value,
     FtPhase.POST_SCALE_CLEANUP.value,
+    FtPhase.MIGRATING.value,
+    FtPhase.RECYCLING_POD.value,
+    FtPhase.WAITING_REBUILD.value,
+}
+
+_MIGRATION_PHASES = {
+    FtPhase.MIGRATING.value,
+    FtPhase.RECYCLING_POD.value,
+    FtPhase.WAITING_REBUILD.value,
 }
 
 
